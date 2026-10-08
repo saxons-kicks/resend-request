@@ -26,8 +26,26 @@ resposta.
 4. Clique em **Reenviar** (ou `Ctrl` / `Cmd` + `Enter`).
 5. Veja status, tempo, tamanho e corpo na aba **Resposta**.
 
-Use o campo de filtro para localizar requisições por URL ou método, e
-**Limpar** para esvaziar a lista.
+### Filtros da lista
+
+A sidebar traz um bloco de filtros para localizar requisições rapidamente:
+
+- **Busca textual (multi-termo).** Separe termos por espaço: todos precisam
+  aparecer (lógica **E**). Prefixe um termo com `-` para **excluir** (ex.:
+  `api -png` mantém o que contém `api` e descarta o que contém `png`). A busca é
+  _case-insensitive_ e casa contra URL completa, path, método e status.
+- **Chips de método.** Mostram apenas os métodos presentes na lista
+  (GET, POST, etc.). Clique para ligar/desligar; sem nenhum selecionado, todos
+  passam.
+- **Somente XHR/Fetch (ligado por padrão).** Mantém só requisições de API,
+  reduzindo o ruído de assets (fontes, imagens como `primeicons.woff2`).
+  Desligue para ver todo o tráfego.
+- **Chips de status 2xx/3xx/4xx/5xx.** Filtram pela classe do status quando
+  disponível. Entradas sem status conhecido ficam de fora quando há seleção.
+- **Contador** no formato `N requisições (M filtradas)`, onde `N` é o total
+  capturado e `M` o que passa pelos filtros atuais.
+- **Limpar filtros** reseta todos os filtros de uma vez (o _Somente XHR/Fetch_
+  volta a ficar ligado). É diferente de **Limpar**, que esvazia a lista inteira.
 
 ## Fidelidade ao Firefox
 

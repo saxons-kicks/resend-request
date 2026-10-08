@@ -12,12 +12,32 @@
           <span class="sidebar-title">Requisicoes</span>
           <button id="clearBtn" class="btn btn-ghost" title="Limpar lista">Limpar</button>
         </div>
-        <input
-          id="filterInput"
-          class="filter"
-          type="text"
-          placeholder="Filtrar por URL ou metodo..."
-        />
+        <!-- Bloco de filtros da sidebar. Reutiliza as variaveis de tema de
+             :root (ver panel.css). A logica fica em panel.js. -->
+        <div class="filters">
+          <input
+            id="filterInput"
+            class="filter"
+            type="text"
+            placeholder="Busca: termos (AND), -excluir"
+          />
+          <!-- Chips de metodo (preenchidos dinamicamente pelo panel.js). -->
+          <div id="methodChips" class="chips" aria-label="Filtrar por metodo"></div>
+          <!-- Toggle 'Somente XHR/Fetch': ligado por padrao para reduzir ruido
+               de assets (ex. primeicons.woff2). -->
+          <label class="toggle">
+            <input id="onlyXhrToggle" type="checkbox" checked />
+            <span>Somente XHR/Fetch</span>
+          </label>
+          <!-- Chips de status 2xx/3xx/4xx/5xx. -->
+          <div id="statusChips" class="chips" aria-label="Filtrar por status"></div>
+          <div class="filters-footer">
+            <button id="clearFiltersBtn" class="btn btn-ghost" title="Limpar filtros">
+              Limpar filtros
+            </button>
+            <span id="requestCount" class="request-count"></span>
+          </div>
+        </div>
         <ul id="requestList" class="request-list"></ul>
         <div id="emptyState" class="empty-state">
           Navegue na aba para capturar requisicoes.

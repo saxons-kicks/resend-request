@@ -55,10 +55,24 @@ const state = {
   requests: [],
   selectedId: null,
   nextId: 1,
-  filter: "",
+  // Estado dos filtros da sidebar (FEAT-002):
+  //  - text: busca textual (multi-termo AND, '-termo' = exclusao).
+  //  - methods: Set de metodos selecionados (vazio = todos).
+  //  - onlyXhr: quando true, mantem so XHR/Fetch (ligado por padrao, reduz
+  //    ruido de assets como primeicons.woff2).
+  //  - statusClasses: Set de classes de status ('2xx'..'5xx'; vazio = todos).
+  filters: {
+    text: "",
+    methods: new Set(),
+    onlyXhr: true,
+    statusClasses: new Set(),
+  },
   // Map dedupeKey -> entry ja inserida, para o merge/dedupe HAR x webRequest.
   byKey: new Map(),
 };
+
+// Classes de status oferecidas nos chips, na ordem de exibicao.
+const STATUS_CLASSES = ["2xx", "3xx", "4xx", "5xx"];
 
 // tabId da aba inspecionada; usado para filtrar o historico/push do SW.
 const inspectedTabId =
@@ -74,6 +88,11 @@ const el = {
   requestList: document.getElementById("requestList"),
   emptyState: document.getElementById("emptyState"),
   filterInput: document.getElementById("filterInput"),
+  methodChips: document.getElementById("methodChips"),
+  onlyXhrToggle: document.getElementById("onlyXhrToggle"),
+  statusChips: document.getElementById("statusChips"),
+  clearFiltersBtn: document.getElementById("clearFiltersBtn"),
+  requestCount: document.getElementById("requestCount"),
   clearBtn: document.getElementById("clearBtn"),
 
   editorEmpty: document.getElementById("editorEmpty"),
@@ -336,17 +355,127 @@ function upsert(incoming, source) {
 // -------------------------------------------------------------------------
 // Lista de requisicoes
 // -------------------------------------------------------------------------
+// Classe de status de uma entry ('2xx'..'5xx') ou null quando indisponivel.
+function statusClassOf(entry) {
+  if (entry.statusCode == null) return null;
+  const cls = Math.floor(entry.statusCode / 100);
+  if (cls < 1 || cls > 5) return null;
+  return cls + "xx";
+}
+
+// Aplica os filtros na ordem: onlyXhr -> metodos -> status -> busca textual.
 function matchesFilter(entry) {
-  if (!state.filter) return true;
-  const f = state.filter.toLowerCase();
+  const f = state.filters;
+
+  // (a) Somente XHR/Fetch. Quando ligado, mantem so requisicoes de API. Se o
+  // 'type' estiver ausente, tratamos como nao-API => fica fora quando ligado.
+  if (f.onlyXhr) {
+    const t = entry.type || "";
+    if (t !== "xmlhttprequest" && t !== "fetch") return false;
+  }
+
+  // (b) Metodos: se houver selecao, mantem so os metodos escolhidos.
+  if (f.methods.size > 0 && !f.methods.has(entry.method)) return false;
+
+  // (c) Status: se houver selecao e a entry tiver statusCode, mantem so a
+  // classe correspondente. Entradas sem statusCode ficam fora quando ha filtro.
+  if (f.statusClasses.size > 0) {
+    const sc = statusClassOf(entry);
+    if (!sc || !f.statusClasses.has(sc)) return false;
+  }
+
+  // (d) Busca textual: multi-termo separado por espaco. Termo iniciado por '-'
+  // e exclusao (nao pode aparecer); os demais sao AND (todos devem aparecer).
+  // Comparacao case-insensitive contra url + path + metodo + statusCode.
+  const text = f.text.trim();
+  if (text) {
+    const haystack = buildHaystack(entry);
+    const terms = text.toLowerCase().split(/\s+/).filter(Boolean);
+    for (const term of terms) {
+      if (term.startsWith("-")) {
+        const needle = term.slice(1);
+        if (needle && haystack.includes(needle)) return false;
+      } else if (!haystack.includes(term)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+// String de busca composta: url completa + path + metodo + status, minuscula.
+function buildHaystack(entry) {
+  let path = "";
+  try {
+    path = new URL(entry.url).pathname;
+  } catch {
+    path = "";
+  }
   return (
-    entry.url.toLowerCase().includes(f) ||
-    entry.method.toLowerCase().includes(f)
-  );
+    entry.url +
+    " " +
+    path +
+    " " +
+    entry.method +
+    " " +
+    (entry.statusCode != null ? entry.statusCode : "")
+  )
+    .toLowerCase();
+}
+
+// Renderiza os chips de metodo a partir dos metodos presentes nas requisicoes.
+// Clicar liga/desliga o metodo no Set e re-renderiza a lista.
+function renderMethodChips() {
+  if (!el.methodChips) return;
+  const present = Array.from(new Set(state.requests.map((r) => r.method))).sort();
+
+  el.methodChips.innerHTML = "";
+  for (const method of present) {
+    const chip = document.createElement("button");
+    chip.className = "chip" + (state.filters.methods.has(method) ? " active" : "");
+    chip.textContent = method;
+    chip.addEventListener("click", () => {
+      if (state.filters.methods.has(method)) state.filters.methods.delete(method);
+      else state.filters.methods.add(method);
+      renderRequestList();
+    });
+    el.methodChips.appendChild(chip);
+  }
+}
+
+// Renderiza os chips de status (2xx..5xx). Alterna a classe no Set ao clicar.
+function renderStatusChips() {
+  if (!el.statusChips) return;
+  el.statusChips.innerHTML = "";
+  for (const cls of STATUS_CLASSES) {
+    const chip = document.createElement("button");
+    chip.className = "chip" + (state.filters.statusClasses.has(cls) ? " active" : "");
+    chip.textContent = cls;
+    chip.addEventListener("click", () => {
+      if (state.filters.statusClasses.has(cls)) state.filters.statusClasses.delete(cls);
+      else state.filters.statusClasses.add(cls);
+      renderRequestList();
+    });
+    el.statusChips.appendChild(chip);
+  }
 }
 
 function renderRequestList() {
+  // Mantem os chips em sincronia (metodos presentes e estados ativos).
+  renderMethodChips();
+  renderStatusChips();
+
   const visible = state.requests.filter(matchesFilter);
+
+  // Contador 'N requisicoes (M filtradas)': N = total, M = visiveis.
+  if (el.requestCount) {
+    el.requestCount.textContent =
+      state.requests.length +
+      " requisicoes (" +
+      visible.length +
+      " filtradas)";
+  }
 
   el.emptyState.hidden = state.requests.length > 0;
   el.requestList.innerHTML = "";
@@ -645,10 +774,42 @@ el.clearBtn.addEventListener("click", () => {
   renderRequestList();
 });
 
+// Debounce ~150ms no input de busca para nao re-renderizar a cada tecla.
+let filterDebounce = null;
 el.filterInput.addEventListener("input", (e) => {
-  state.filter = e.target.value;
-  renderRequestList();
+  const value = e.target.value;
+  if (filterDebounce) clearTimeout(filterDebounce);
+  filterDebounce = setTimeout(() => {
+    state.filters.text = value;
+    renderRequestList();
+  }, 150);
 });
+
+// Toggle 'Somente XHR/Fetch'.
+if (el.onlyXhrToggle) {
+  el.onlyXhrToggle.addEventListener("change", (e) => {
+    state.filters.onlyXhr = e.target.checked;
+    renderRequestList();
+  });
+}
+
+// 'Limpar filtros': zera text/methods/status e volta onlyXhr para true,
+// refletindo o reset nos proprios controles da UI.
+if (el.clearFiltersBtn) {
+  el.clearFiltersBtn.addEventListener("click", () => {
+    state.filters.text = "";
+    state.filters.methods.clear();
+    state.filters.onlyXhr = true;
+    state.filters.statusClasses.clear();
+    if (filterDebounce) {
+      clearTimeout(filterDebounce);
+      filterDebounce = null;
+    }
+    el.filterInput.value = "";
+    if (el.onlyXhrToggle) el.onlyXhrToggle.checked = true;
+    renderRequestList();
+  });
+}
 
 for (const tab of el.tabs) {
   tab.addEventListener("click", () => activateTab(tab.dataset.tab));

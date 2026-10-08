@@ -59,8 +59,17 @@ body {
   color: var(--text-dim);
 }
 
+/* ---------- Bloco de filtros ---------- */
+.filters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
 .filter {
-  margin: 8px;
+  width: 100%;
   padding: 6px 8px;
   background: var(--bg);
   border: 1px solid var(--border);
@@ -71,6 +80,73 @@ body {
 
 .filter:focus {
   border-color: var(--accent);
+}
+
+/* Chips de metodo e status. */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.chips:empty {
+  display: none;
+}
+
+.chip {
+  padding: 2px 8px;
+  background: var(--bg-elev);
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+  font-size: 11px;
+  font-family: var(--mono);
+  user-select: none;
+}
+
+.chip:hover {
+  color: var(--text);
+}
+
+.chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+/* Toggle 'Somente XHR/Fetch'. */
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.toggle input {
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+
+/* Rodape dos filtros: botao limpar + contador. */
+.filters-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.filters-footer .btn {
+  padding: 4px 8px;
+}
+
+.request-count {
+  color: var(--text-dim);
+  font-size: 11px;
+  text-align: right;
 }
 
 .request-list {
