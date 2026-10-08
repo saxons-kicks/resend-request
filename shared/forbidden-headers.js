@@ -37,6 +37,10 @@ const FORBIDDEN_HEADERS = new Set(
     "trailer",
     "transfer-encoding",
     "upgrade",
+    // User-Agent tambem e um forbidden header name: o fetch comum o descarta
+    // silenciosamente. Precisa ser roteado via DNR (modifyHeaders) para que o
+    // valor editado chegue de verdade ao alvo (fidelidade ao Firefox).
+    "user-agent",
     "via",
   ].map((h) => h.toLowerCase())
 );
