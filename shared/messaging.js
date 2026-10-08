@@ -10,7 +10,13 @@
  *  - background.js: via importScripts("shared/messaging.js") (service worker
  *    classico, sem "type":"module" no manifest).
  *
- * Exposicao via globalThis para funcionar nos dois contextos.
+ * IMPORTANTE (por que uma IIFE e nao `const` no topo):
+ *  No service worker, importScripts() concatena todos os scripts no MESMO
+ *  escopo global. Um `const RESEND_MESSAGE_TYPE = ...` no topo deste arquivo
+ *  vira uma declaracao global que colide ("Identifier already declared") se o
+ *  script for importado mais de uma vez ou se o nome existir em outro lugar do
+ *  escopo global. Por isso NAO declaramos nada global aqui: encapsulamos tudo
+ *  numa IIFE e expomos apenas via globalThis (atribuicao, nao declaracao).
  *
  * Formato do REQUEST enviado pelo painel ao worker:
  *   {
@@ -30,23 +36,54 @@
  *     elapsedMs: number,                  // tempo medido no worker
  *     restrictedHeaders: [string],        // nomes dos headers restritos que o
  *                                         //   worker roteou via DNR nesta req.
- *                                         //   (para o painel sinalizar ao
- *                                         //   usuario que foram aplicados na
- *                                         //   camada de rede)
  *     error: string|null                  // mensagem de erro, se houver
+ *   }
+ *
+ * -------------------------------------------------------------------------
+ * Captura retroativa (service worker via chrome.webRequest) <-> painel
+ * -------------------------------------------------------------------------
+ * O painel so recebe trafego do HAR a partir do momento em que o DevTools e
+ * aberto. Para a lista aparecer SEM F5, o service worker captura em background
+ * via chrome.webRequest e mantem um buffer por aba; o painel pede esse historico
+ * ao abrir e tambem recebe entradas em tempo real por push. Os dois tipos abaixo
+ * cobrem esse protocolo. Os NOMES DE CAMPO sao identicos nos dois lados.
+ *
+ * get-captured REQUEST (painel -> worker):
+ *   { type: RESEND_GET_CAPTURED_TYPE, tabId: number }
+ *
+ * get-captured RESPONSE (worker -> painel):
+ *   { entries: entry[] }
+ *
+ * captured-push (worker -> painel, em tempo real):
+ *   { type: RESEND_CAPTURED_PUSH_TYPE, tabId: number, entry: entry }
+ *
+ * Shape de 'entry' (identico nos dois lados):
+ *   {
+ *     requestId: string,                  // id da requisicao (correlacao webRequest)
+ *     tabId: number,                      // aba de origem
+ *     method: string,                     // ex.: "GET", "POST"
+ *     url: string,                        // URL alvo
+ *     type: string,                       // resourceType (ex.: "xmlhttprequest")
+ *     requestHeaders: [{ name: string, value: string }],
+ *     bodyText: string,                   // corpo cru decodificado (pode ser "")
+ *     timeStamp: number,                  // epoch ms do inicio da requisicao
+ *     statusCode: number|null             // status HTTP; null em erro/pendente
  *   }
  */
 
-// Tipo da mensagem de reenvio. Nome unico e estavel usado pelos dois lados.
-const RESEND_MESSAGE_TYPE = "resend-request";
+(function (global) {
+  // Idempotente: se ja foi carregado (ex.: reimport no worker), nao refaz.
+  if (global.ResendMessaging) return;
 
-// Nome do header-marcador que o painel/worker usam para escopar a regra DNR
-// apenas a esta requisicao especifica (ver background.js).
-const RESEND_MARKER_HEADER = "X-Resend-Request-Id";
-
-// Expor no escopo global para que panel.js e background.js acessem as mesmas
-// constantes sem precisar de modulos ES.
-globalThis.ResendMessaging = {
-  RESEND_MESSAGE_TYPE,
-  RESEND_MARKER_HEADER,
-};
+  global.ResendMessaging = {
+    // Tipo da mensagem de reenvio. Nome unico e estavel usado pelos dois lados.
+    RESEND_MESSAGE_TYPE: "resend-request",
+    // Header-marcador que escopa a regra DNR apenas a esta requisicao (ver
+    // background.js).
+    RESEND_MARKER_HEADER: "X-Resend-Request-Id",
+    // Painel pede ao worker o historico capturado em background para a aba.
+    RESEND_GET_CAPTURED_TYPE: "resend-get-captured",
+    // Worker empurra ao painel uma entrada nova/atualizada em tempo real.
+    RESEND_CAPTURED_PUSH_TYPE: "resend-captured-push",
+  };
+})(globalThis);

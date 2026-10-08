@@ -28,7 +28,12 @@
 
 importScripts("shared/messaging.js", "shared/forbidden-headers.js");
 
-const { RESEND_MESSAGE_TYPE, RESEND_MARKER_HEADER } = globalThis.ResendMessaging;
+const {
+  RESEND_MESSAGE_TYPE,
+  RESEND_MARKER_HEADER,
+  RESEND_GET_CAPTURED_TYPE,
+  RESEND_CAPTURED_PUSH_TYPE,
+} = globalThis.ResendMessaging;
 const { isForbiddenHeader } = globalThis.ResendForbiddenHeaders;
 
 // Content-Length NAO e aplicado manualmente: o navegador o calcula a partir do
@@ -75,11 +80,237 @@ function buildRegexFilter(url) {
   return "^" + escapeRegexFilter(url) + "$";
 }
 
+// =========================================================================
+// Captura retroativa em background (chrome.webRequest)
+// =========================================================================
+// LIMITE DE PLATAFORMA: chrome.devtools.network / getHAR NAO recuperam o
+// trafego anterior a abertura do DevTools -- o painel so enxerga o que passou
+// enquanto o DevTools esteve aberto. Para a lista aparecer SEM F5, capturamos
+// aqui no service worker via chrome.webRequest, que observa a rede de forma
+// independente do DevTools. O corpo (requestBody) do webRequest vem como
+// raw/formData e pode faltar ou ser menos completo que o do HAR; por isso o
+// painel faz um MERGE/DEDUPE preferindo os dados do HAR, usando esta captura
+// apenas para popular a lista imediatamente ao abrir.
+
+// Buffer por aba: tabId -> entry[]. Limite por aba para nao crescer sem limite.
+const capturedByTab = new Map();
+const MAX_ENTRIES_PER_TAB = 500;
+// Chave usada em chrome.storage.session para sobreviver ao ciclo de vida do SW.
+const CAPTURED_STORAGE_KEY = "capturedByTab";
+
+// Reidratacao na inicializacao do SW: o service worker MV3 e encerrado quando
+// ocioso e perde o estado em memoria. chrome.storage.session guarda o buffer
+// apenas na memoria do navegador (nao vai pro disco e some ao fechar o
+// navegador), o que e exatamente o escopo que queremos para este historico.
+try {
+  chrome.storage.session.get(CAPTURED_STORAGE_KEY, (data) => {
+    try {
+      if (chrome.runtime.lastError) return; // falha silenciosa, mantem vazio.
+      const stored = data && data[CAPTURED_STORAGE_KEY];
+      if (stored && typeof stored === "object") {
+        for (const key of Object.keys(stored)) {
+          const list = stored[key];
+          if (Array.isArray(list)) capturedByTab.set(Number(key), list);
+        }
+      }
+    } catch (err) {
+      console.error("Resend Request: falha ao reidratar captura", err);
+    }
+  });
+} catch (err) {
+  // storage.session pode nao existir em ambientes antigos; segue em memoria.
+  console.error("Resend Request: storage.session indisponivel", err);
+}
+
+// Persistencia THROTTLED: no maximo ~1x/segundo para nao martelar o storage a
+// cada evento de rede. Tratamos erros de cota/escrita de forma graciosa,
+// mantendo o buffer em memoria mesmo se a gravacao falhar.
+let persistTimer = null;
+let persistPending = false;
+
+function persistCaptured(force) {
+  if (!force) {
+    if (persistTimer) {
+      persistPending = true;
+      return;
+    }
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      if (persistPending) {
+        persistPending = false;
+        persistCaptured(true);
+      }
+    }, 1000);
+  }
+
+  const plain = {};
+  for (const [tabId, list] of capturedByTab.entries()) {
+    plain[tabId] = list;
+  }
+  try {
+    chrome.storage.session.set({ [CAPTURED_STORAGE_KEY]: plain }, () => {
+      // Erros de cota caem aqui; so logamos e seguimos com o buffer em memoria.
+      if (chrome.runtime.lastError) {
+        console.warn(
+          "Resend Request: falha ao persistir captura:",
+          chrome.runtime.lastError.message
+        );
+      }
+    });
+  } catch (err) {
+    console.warn("Resend Request: falha ao persistir captura", err);
+  }
+}
+
+// Localiza/cria a entry de uma aba por requestId (correlacao entre eventos).
+function getOrCreateEntry(tabId, requestId) {
+  let list = capturedByTab.get(tabId);
+  if (!list) {
+    list = [];
+    capturedByTab.set(tabId, list);
+  }
+  let entry = list.find((e) => e.requestId === requestId);
+  if (!entry) {
+    entry = {
+      requestId,
+      tabId,
+      method: "GET",
+      url: "",
+      type: "",
+      requestHeaders: [],
+      bodyText: "",
+      timeStamp: 0,
+      statusCode: null,
+    };
+    // Mais recentes no inicio; descarta as mais antigas ao estourar o limite.
+    list.unshift(entry);
+    if (list.length > MAX_ENTRIES_PER_TAB) list.length = MAX_ENTRIES_PER_TAB;
+  }
+  return entry;
+}
+
+// Empurra a entry ao painel (se houver algum ouvindo). "Receiving end does not
+// exist" e esperado quando nenhum painel esta aberto -- ignoramos.
+function pushEntry(tabId, entry) {
+  try {
+    chrome.runtime.sendMessage(
+      { type: RESEND_CAPTURED_PUSH_TYPE, tabId, entry },
+      () => {
+        void chrome.runtime.lastError; // consome o erro esperado.
+      }
+    );
+  } catch (err) {
+    void err; // ignora falhas de envio sem painel ouvindo.
+  }
+}
+
+// Decodifica o corpo da requisicao a partir de requestBody (raw/formData).
+function decodeRequestBody(requestBody) {
+  if (!requestBody) return "";
+  try {
+    if (Array.isArray(requestBody.raw) && requestBody.raw.length) {
+      // raw: lista de { bytes: ArrayBuffer }. Concatena e decodifica UTF-8.
+      const decoder = new TextDecoder("utf-8");
+      let text = "";
+      for (const chunk of requestBody.raw) {
+        if (chunk && chunk.bytes) {
+          text += decoder.decode(new Uint8Array(chunk.bytes), { stream: true });
+        }
+      }
+      text += decoder.decode();
+      return text;
+    }
+    if (requestBody.formData && typeof requestBody.formData === "object") {
+      // formData: { chave: [valores] } -> "k=v&k=v..." com encode.
+      const parts = [];
+      for (const key of Object.keys(requestBody.formData)) {
+        const values = requestBody.formData[key] || [];
+        for (const value of values) {
+          parts.push(
+            encodeURIComponent(key) + "=" + encodeURIComponent(value)
+          );
+        }
+      }
+      return parts.join("&");
+    }
+  } catch (err) {
+    console.error("Resend Request: falha ao decodificar corpo", err);
+  }
+  return "";
+}
+
+// onBeforeRequest: cria/atualiza a entry com dados basicos + corpo.
+chrome.webRequest.onBeforeRequest.addListener(
+  (details) => {
+    if (details.tabId < 0) return; // ignora o fetch do proprio SW e afins.
+    const entry = getOrCreateEntry(details.tabId, details.requestId);
+    entry.method = (details.method || "GET").toUpperCase();
+    entry.url = details.url || "";
+    entry.type = details.type || "";
+    entry.timeStamp = details.timeStamp || Date.now();
+    entry.bodyText = decodeRequestBody(details.requestBody);
+    pushEntry(details.tabId, entry);
+    persistCaptured(false);
+  },
+  { urls: ["<all_urls>"] },
+  ["requestBody"]
+);
+
+// onSendHeaders: preenche os headers de requisicao da mesma entry.
+chrome.webRequest.onSendHeaders.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    const entry = getOrCreateEntry(details.tabId, details.requestId);
+    entry.requestHeaders = (details.requestHeaders || []).map((h) => ({
+      name: h.name,
+      value: h.value != null ? h.value : "",
+    }));
+    pushEntry(details.tabId, entry);
+    persistCaptured(false);
+  },
+  { urls: ["<all_urls>"] },
+  ["requestHeaders", "extraHeaders"]
+);
+
+// onCompleted: grava o statusCode final e persiste (ao menos aqui).
+chrome.webRequest.onCompleted.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    const entry = getOrCreateEntry(details.tabId, details.requestId);
+    entry.statusCode =
+      typeof details.statusCode === "number" ? details.statusCode : null;
+    pushEntry(details.tabId, entry);
+    persistCaptured(true); // garante persistencia ao concluir.
+  },
+  { urls: ["<all_urls>"] }
+);
+
+// onErrorOccurred: a requisicao falhou; statusCode fica null.
+chrome.webRequest.onErrorOccurred.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    const entry = getOrCreateEntry(details.tabId, details.requestId);
+    entry.statusCode = null;
+    pushEntry(details.tabId, entry);
+    persistCaptured(false);
+  },
+  { urls: ["<all_urls>"] }
+);
+
 // -------------------------------------------------------------------------
 // Listener principal
 // -------------------------------------------------------------------------
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!message || message.type !== RESEND_MESSAGE_TYPE) {
+  if (!message) return; // nada a fazer.
+
+  // Historico capturado em background: responde com as entradas da aba pedida.
+  if (message.type === RESEND_GET_CAPTURED_TYPE) {
+    sendResponse({ entries: capturedByTab.get(message.tabId) || [] });
+    return; // resposta sincrona; nao mantem o canal aberto.
+  }
+
+  // Reenvio: roteado SO pelo seu type. Qualquer outro type nao e nosso.
+  if (message.type !== RESEND_MESSAGE_TYPE) {
     return; // nao e para nos; nao usamos o canal.
   }
 
@@ -188,6 +419,16 @@ async function handleResend({ method, url, headers, body }) {
       options.body = body;
     }
 
+    console.info(
+      "Resend Request: disparando fetch",
+      safeMethod,
+      url,
+      "| headers normais:",
+      normalHeaders.map((h) => h.name),
+      "| restritos (via DNR):",
+      restrictedHeaders.map((h) => h.name)
+    );
+
     const started = Date.now();
     const res = await fetch(url, options);
     const elapsedMs = Date.now() - started;
@@ -210,6 +451,32 @@ async function handleResend({ method, url, headers, body }) {
       error: null,
     };
   } catch (err) {
+    const rawMsg = err && err.message ? err.message : String(err);
+    console.error("Resend Request: fetch falhou", url, err);
+
+    // "Failed to fetch" e um erro de rede generico (TypeError). Para localhost,
+    // as causas tipicas sao: servidor nao esta no ar, porta errada, ou a
+    // permissao de host nao foi concedida para a origem. Damos uma dica
+    // acionavel em vez do antigo texto vago sobre CORS.
+    let hint = "";
+    if (/failed to fetch/i.test(rawMsg)) {
+      let origin = url;
+      try {
+        origin = new URL(url).origin;
+      } catch {
+        /* mantem url crua */
+      }
+      hint =
+        " Nao foi possivel conectar a " +
+        origin +
+        ". Verifique se: (1) o servidor esta rodando nessa porta; " +
+        "(2) a URL/porta estao corretas; " +
+        "(3) a extensao tem permissao de host para essa origem " +
+        "(chrome://extensions > detalhes > 'Permissoes do site'). " +
+        "Como o fetch roda no service worker da extensao, CORS do alvo " +
+        "NAO deveria bloquear este reenvio.";
+    }
+
     return {
       status: 0,
       statusText: "",
@@ -217,10 +484,7 @@ async function handleResend({ method, url, headers, body }) {
       bodyText: "",
       elapsedMs: 0,
       restrictedHeaders: restrictedHeaders.map((h) => h.name),
-      error:
-        "Falha ao reenviar: " +
-        (err && err.message ? err.message : String(err)) +
-        " (pode ser rede, URL invalida ou CORS do alvo).",
+      error: "Falha ao reenviar: " + rawMsg + "." + hint,
     };
   } finally {
     // Remove a regra em TODOS os caminhos (sucesso ou erro), para nao acumular.

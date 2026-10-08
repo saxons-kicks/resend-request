@@ -19,18 +19,53 @@
 
 // Protocolo de mensagens e lista de headers restritos vem dos modulos
 // compartilhados (carregados em panel.html antes deste arquivo).
-const { RESEND_MESSAGE_TYPE } = globalThis.ResendMessaging;
-const { isForbiddenHeader } = globalThis.ResendForbiddenHeaders;
+//
+// IMPORTANTE: acessamos com fallback tolerante a undefined. Se um desses
+// modulos nao tiver carregado, uma destruturacao direta (const {x} = undefined)
+// lancaria TypeError no TOPO do arquivo e abortaria TODO o panel.js, incluindo
+// o registro do listener de captura la embaixo -- fazendo a extensao parar de
+// capturar requisicoes. A captura NAO pode depender da parte de reenvio.
+const ResendMessaging = globalThis.ResendMessaging || {};
+const ResendForbiddenHeaders = globalThis.ResendForbiddenHeaders || {};
+const RESEND_MESSAGE_TYPE = ResendMessaging.RESEND_MESSAGE_TYPE || "resend-request";
+// Mesmo fallback tolerante a undefined: a captura/consumo do historico nao pode
+// ficar refem do carregamento dos modulos compartilhados.
+const RESEND_GET_CAPTURED_TYPE =
+  ResendMessaging.RESEND_GET_CAPTURED_TYPE || "resend-get-captured";
+const RESEND_CAPTURED_PUSH_TYPE =
+  ResendMessaging.RESEND_CAPTURED_PUSH_TYPE || "resend-captured-push";
+const isForbiddenHeader =
+  ResendForbiddenHeaders.isForbiddenHeader || (() => false);
+
+if (!globalThis.ResendMessaging || !globalThis.ResendForbiddenHeaders) {
+  // Diagnostico: a captura continua funcionando (usamos fallbacks acima), mas o
+  // reenvio pode ficar degradado. Avisa no console do painel de DevTools.
+  console.warn(
+    "Resend Request: modulos compartilhados (shared/messaging.js, " +
+      "shared/forbidden-headers.js) nao carregaram. A captura segue ativa; " +
+      "verifique a ordem/inclusao dos <script> em panel.html."
+  );
+}
 
 // -------------------------------------------------------------------------
 // Estado
 // -------------------------------------------------------------------------
 const state = {
-  requests: [], // { id, method, url, headers:[{name,value}], body }
+  // { id, method, url, headers:[{name,value}], body, type, statusCode }
+  requests: [],
   selectedId: null,
   nextId: 1,
   filter: "",
+  // Map dedupeKey -> entry ja inserida, para o merge/dedupe HAR x webRequest.
+  byKey: new Map(),
 };
+
+// tabId da aba inspecionada; usado para filtrar o historico/push do SW.
+const inspectedTabId =
+  (chrome.devtools &&
+    chrome.devtools.inspectedWindow &&
+    chrome.devtools.inspectedWindow.tabId) ||
+  null;
 
 // -------------------------------------------------------------------------
 // Referencias de DOM
@@ -63,19 +98,135 @@ const el = {
 // -------------------------------------------------------------------------
 // Captura de requisicoes (API de DevTools)
 // -------------------------------------------------------------------------
+// Mostra uma mensagem de diagnostico no proprio painel (sem precisar abrir o
+// console separado do painel), facilitando entender o estado da captura.
+function setDiag(text) {
+  if (el.emptyState) el.emptyState.textContent = text;
+}
+
 if (chrome.devtools && chrome.devtools.network) {
+  console.info(
+    "Resend Request: listener de captura registrado (onRequestFinished)."
+  );
+
   chrome.devtools.network.onRequestFinished.addListener((harEntry) => {
     try {
+      const u = harEntry && harEntry.request && harEntry.request.url;
+      console.info("Resend Request: onRequestFinished disparou ->", u);
       addCapturedRequest(harEntry);
     } catch (err) {
-      // Nunca deixar um erro de parsing quebrar o listener.
       console.error("Resend Request: falha ao capturar entrada HAR", err);
     }
   });
+
+  // Carrega o que ja esta no HAR da aba inspecionada, para popular a lista
+  // mesmo que o painel tenha sido aberto depois das requisicoes acontecerem.
+  // O DevTools do Chrome so comeca a gravar rede a partir do momento em que
+  // esta aberto; requisicoes anteriores a isso nao estarao no HAR -- por isso,
+  // se a lista vier vazia, recarregar a pagina (F5) com o DevTools aberto e o
+  // caminho para capturar o trafego inicial.
+  if (typeof chrome.devtools.network.getHAR === "function") {
+    chrome.devtools.network.getHAR((harLog) => {
+      try {
+        const entries = (harLog && harLog.entries) || [];
+        console.info(
+          "Resend Request: getHAR retornou",
+          entries.length,
+          "entradas iniciais."
+        );
+        for (const entry of entries) addCapturedRequest(entry);
+        if (state.requests.length === 0) {
+          setDiag(
+            "Captura ativa, mas o historico (HAR) veio vazio. Recarregue a " +
+              "pagina (F5) com o DevTools aberto para capturar as requisicoes."
+          );
+        }
+      } catch (err) {
+        console.error("Resend Request: falha ao carregar HAR inicial", err);
+        setDiag("Captura ativa. Faca/recarregue requisicoes na pagina.");
+      }
+    });
+  } else {
+    setDiag("Captura ativa. Faca/recarregue requisicoes na pagina.");
+  }
+} else {
+  console.warn(
+    "Resend Request: chrome.devtools.network indisponivel."
+  );
+  setDiag(
+    "ERRO: este painel nao esta no contexto de DevTools (chrome.devtools " +
+      "indisponivel). Abra o painel dentro do DevTools de uma aba."
+  );
 }
 
+// -------------------------------------------------------------------------
+// Captura retroativa vinda do service worker (chrome.webRequest)
+// -------------------------------------------------------------------------
+// O HAR so enxerga trafego posterior a abertura do DevTools. Para a lista
+// aparecer SEM F5, pedimos ao service worker o historico capturado em
+// background e tambem ouvimos pushes em tempo real. So consideramos entradas da
+// aba inspecionada.
+if (chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
+  // 1) Historico ja capturado em background, para popular imediatamente.
+  try {
+    chrome.runtime.sendMessage(
+      { type: RESEND_GET_CAPTURED_TYPE, tabId: inspectedTabId },
+      (resp) => {
+        // Erro esperado se o SW ainda nao respondeu; so ignoramos.
+        if (chrome.runtime.lastError) {
+          console.info(
+            "Resend Request: historico do SW indisponivel:",
+            chrome.runtime.lastError.message
+          );
+          return;
+        }
+        const entries = (resp && resp.entries) || [];
+        console.info(
+          "Resend Request: historico do SW retornou",
+          entries.length,
+          "entradas."
+        );
+        for (const entry of entries) ingestCapturedEntry(entry);
+      }
+    );
+  } catch (err) {
+    console.error("Resend Request: falha ao pedir historico do SW", err);
+  }
+
+  // 2) Pushes em tempo real: a lista cresce sem polling. Aceita so a aba atual.
+  chrome.runtime.onMessage.addListener((message) => {
+    if (!message || message.type !== RESEND_CAPTURED_PUSH_TYPE) return;
+    const entry = message.entry;
+    if (!entry) return;
+    if (inspectedTabId != null && entry.tabId !== inspectedTabId) return;
+    ingestCapturedEntry(entry);
+  });
+}
+
+// Converte uma entry do webRequest (shape do protocolo) para o modelo do painel
+// e faz o upsert com dedupe. Mais tolerante/menos completa que o HAR.
+function ingestCapturedEntry(entry) {
+  if (!entry || !entry.url) return;
+  upsert(
+    {
+      method: (entry.method || "GET").toUpperCase(),
+      url: entry.url,
+      headers: Array.isArray(entry.requestHeaders)
+        ? entry.requestHeaders.map((h) => ({ name: h.name, value: h.value }))
+        : [],
+      body: typeof entry.bodyText === "string" ? entry.bodyText : "",
+      type: entry.type || "",
+      statusCode: entry.statusCode != null ? entry.statusCode : null,
+      timeStamp: entry.timeStamp || 0,
+    },
+    "webRequest"
+  );
+}
+
+// Converte uma entrada HAR (onRequestFinished/getHAR) para o modelo do painel e
+// faz o upsert com dedupe. O HAR e a fonte de MAIOR fidelidade (headers/body).
 function addCapturedRequest(harEntry) {
-  const req = harEntry.request;
+  const req = harEntry && harEntry.request;
   if (!req || !req.url) return;
 
   const headers = (req.headers || [])
@@ -98,15 +249,87 @@ function addCapturedRequest(harEntry) {
     }
   }
 
+  // type/statusCode do HAR (quando disponiveis): _resourceType e response.status.
+  const type = harEntry._resourceType || "";
+  const statusCode =
+    harEntry.response && typeof harEntry.response.status === "number"
+      ? harEntry.response.status
+      : null;
+
+  // timeStamp do HAR em ms (startedDateTime). Fallback para agora.
+  let timeStamp = 0;
+  if (harEntry.startedDateTime) {
+    const parsed = Date.parse(harEntry.startedDateTime);
+    if (!Number.isNaN(parsed)) timeStamp = parsed;
+  }
+
+  upsert(
+    { method: (req.method || "GET").toUpperCase(), url: req.url, headers, body, type, statusCode, timeStamp },
+    "har"
+  );
+}
+
+// -------------------------------------------------------------------------
+// Merge/dedupe HAR x webRequest
+// -------------------------------------------------------------------------
+// Chave de dedupe: metodo + URL + timestamp arredondado ao segundo. Isso agrupa
+// a mesma requisicao vista pelas duas fontes (webRequest no SW e HAR no painel),
+// que chegam com instantes proximos.
+function dedupeKey(incoming) {
+  return (
+    incoming.method +
+    "\n" +
+    incoming.url +
+    "\n" +
+    Math.round((incoming.timeStamp || 0) / 1000)
+  );
+}
+
+// Insere ou atualiza uma requisicao na lista.
+//  - source 'har': fonte de maior fidelidade (headers/body mais completos).
+//  - source 'webRequest': captura retroativa; usada para popular ao abrir.
+// Se a chave ja existe, fazemos UPGRADE preferindo os dados do HAR e
+// preenchendo statusCode/type quando faltarem. Senao, inserimos nova linha.
+function upsert(incoming, source) {
+  const key = dedupeKey(incoming);
+  const existing = state.byKey.get(key);
+
+  if (existing) {
+    // Prefere headers/body do HAR; so sobrescreve se vier do HAR (ou se o atual
+    // estiver vazio e o novo tiver conteudo).
+    if (source === "har") {
+      if (incoming.headers && incoming.headers.length) existing.headers = incoming.headers;
+      if (incoming.body) existing.body = incoming.body;
+      existing.method = incoming.method;
+      existing.url = incoming.url;
+    } else {
+      // webRequest so completa buracos para nao sobrescrever o HAR.
+      if ((!existing.headers || !existing.headers.length) && incoming.headers.length) {
+        existing.headers = incoming.headers;
+      }
+      if (!existing.body && incoming.body) existing.body = incoming.body;
+    }
+    // statusCode/type: preenche quando faltarem (qualquer fonte serve).
+    if (existing.statusCode == null && incoming.statusCode != null) {
+      existing.statusCode = incoming.statusCode;
+    }
+    if (!existing.type && incoming.type) existing.type = incoming.type;
+    renderRequestList();
+    return;
+  }
+
   const entry = {
     id: state.nextId++,
-    method: (req.method || "GET").toUpperCase(),
-    url: req.url,
-    headers,
-    body,
+    method: incoming.method,
+    url: incoming.url,
+    headers: incoming.headers || [],
+    body: incoming.body || "",
+    type: incoming.type || "",
+    statusCode: incoming.statusCode != null ? incoming.statusCode : null,
   };
 
   state.requests.unshift(entry);
+  state.byKey.set(key, entry);
   renderRequestList();
 }
 
@@ -415,6 +638,7 @@ el.addHeaderBtn.addEventListener("click", () => {
 
 el.clearBtn.addEventListener("click", () => {
   state.requests = [];
+  state.byKey.clear();
   state.selectedId = null;
   el.editorContent.hidden = true;
   el.editorEmpty.hidden = false;
