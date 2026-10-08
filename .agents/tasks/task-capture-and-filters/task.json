@@ -1,0 +1,7 @@
+{
+  "task_id": "task-capture-and-filters",
+  "task_description": "Melhorar a extensao DevTools MV3 'Resend Request': (1) captura retroativa das requisicoes via chrome.webRequest no service worker, com buffer por aba persistido em chrome.storage.session e merge/dedupe com a captura via HAR, para a lista aparecer ao abrir o painel sem F5; (2) refazer a UI de filtros da sidebar (busca multi-termo com exclusao, chips de metodo, 'Somente XHR/Fetch' ligado por padrao, filtro por status, contador, limpar filtros). Vanilla JS, sem bundler. Trabalhar direto em c:/projetos/fork/resend-request (sem worktree).",
+  "status": "pending",
+  "feature_order": ["FEAT-001", "FEAT-002"],
+  "blocked_reason": null
+}
