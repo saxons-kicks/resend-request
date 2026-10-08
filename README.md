@@ -29,27 +29,52 @@ resposta.
 Use o campo de filtro para localizar requisições por URL ou método, e
 **Limpar** para esvaziar a lista.
 
+## Fidelidade ao Firefox
+
+Diferente de um `fetch` comum (que descarta headers "proibidos"), esta versão
+tem **fidelidade total** ao *Edit & Resend* do Firefox:
+
+- **Headers restritos são aplicados de verdade.** `Host`, `Origin`, `Referer`,
+  `Cookie`, `User-Agent` e prefixos `Sec-` / `Proxy-` são reescritos na **camada
+  de rede** via a API `declarativeNetRequest`. No editor eles aparecem com
+  destaque apenas **informativo** (não são mais riscados nem ignorados).
+- **Reenvio para `localhost` / `127.0.0.1`**, inclusive *mixed content* (página
+  `https` reenviando para `http://localhost`). Como o `fetch` roda no service
+  worker, não sofre o bloqueio de conteúdo misto da página.
+- **Cookies / credenciais da sessão incluídos por padrão** (`credentials:
+  "include"`, padrão do Firefox).
+- **`Content-Length` é deixado para o navegador calcular** a partir do corpo —
+  defini-lo manualmente causaria divergência, então ele é ignorado.
+
+### Como funciona (arquitetura MV3)
+
+1. O painel coleta método, URL, headers (todos, inclusive restritos) e body e
+   envia ao service worker via `chrome.runtime.sendMessage`.
+2. O service worker (`background.js`) separa os headers normais (que vão direto
+   no `fetch`) dos restritos. Antes do `fetch`, registra uma **regra dinâmica
+   temporária** de `declarativeNetRequest` (`modifyHeaders`) que aplica os
+   headers restritos apenas àquela requisição (escopo por URL + um
+   header-marcador único) e dispara o `fetch` com `credentials: "include"`.
+3. A regra é **sempre removida** depois do `fetch` (inclusive em erro), evitando
+   acúmulo e efeitos colaterais em outras requisições.
+4. A resposta (status, tempo, headers e corpo) volta ao painel e é exibida.
+
 ## Limitações conhecidas
 
-Por restrições de segurança do navegador, um `fetch` comum **não pode
-sobrescrever headers "proibidos"** — por exemplo `Host`, `Origin`, `Referer`,
-`Cookie`, `User-Agent`, `Content-Length` e prefixos `Sec-` / `Proxy-`.
-
-- Esses headers aparecem riscados no editor e são **ignorados no reenvio**.
-- Após enviar, a aba *Resposta* lista quais headers foram descartados.
-- O reenvio também está sujeito às regras de **CORS** da origem alvo.
-
-Para fidelidade total ao Firefox (incluindo headers restritos), a evolução
-natural é reescrever os headers via a API `declarativeNetRequest` — fora do
-escopo desta versão simples.
+- O reenvio continua sujeito às regras de **CORS** da origem alvo quando ela
+  rejeita requisições de outras origens no nível do servidor.
+- A edição é feita por requisição; não há reexecução em lote.
 
 ## Estrutura
 
-| Arquivo        | Função                                                        |
-| -------------- | ------------------------------------------------------------- |
-| `manifest.json`| Manifesto MV3; declara a página de DevTools.                  |
-| `devtools.html`/`devtools.js` | Cria o painel "Resend Request".                |
-| `panel.html`   | Marcação da interface do painel.                              |
-| `panel.css`    | Estilos (tema escuro, estilo DevTools).                       |
-| `panel.js`     | Captura, edição e reenvio das requisições.                    |
-| `icons/`       | Ícones da extensão (16/48/128 px).                            |
+| Arquivo                       | Função                                                            |
+| ----------------------------- | ---------------------------------------------------------------- |
+| `manifest.json`               | Manifesto MV3; declara a página de DevTools e o service worker.  |
+| `devtools.html`/`devtools.js` | Cria o painel "Resend Request".                                  |
+| `background.js`               | Service worker; aplica headers restritos via DNR e faz o `fetch`.|
+| `panel.html`                  | Marcação da interface do painel.                                 |
+| `panel.css`                   | Estilos (tema escuro, estilo DevTools).                          |
+| `panel.js`                    | Captura, edição e envio das requisições ao service worker.       |
+| `shared/messaging.js`         | Protocolo de mensagens painel ↔ worker (fonte única).            |
+| `shared/forbidden-headers.js` | Lista de headers restritos (fonte única).                        |
+| `icons/`                      | Ícones da extensão (16/48/128 px).                               |

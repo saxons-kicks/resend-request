@@ -322,9 +322,11 @@ body {
   color: var(--red);
 }
 
+/* Marcacao apenas INFORMATIVA de header restrito: estes headers agora SAO
+   aplicados de verdade (via camada de rede), entao nada de riscado. Usamos uma
+   cor sutil de destaque coerente com o tema. */
 .header-restricted .header-key {
-  color: var(--text-dim);
-  text-decoration: line-through;
+  color: var(--yellow);
 }
 
 /* ---------- Body ---------- */

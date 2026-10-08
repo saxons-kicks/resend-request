@@ -6,47 +6,21 @@
  * Fluxo:
  *  1. Captura requisicoes da aba Network via chrome.devtools.network.onRequestFinished.
  *  2. Lista na lateral. Ao selecionar, carrega metodo/URL/headers/body no editor.
- *  3. O usuario edita o que quiser e clica "Reenviar": montamos um fetch com os
- *     dados editados e exibimos a resposta.
+ *  3. O usuario edita o que quiser e clica "Reenviar": enviamos os dados ao
+ *     service worker (background.js), que aplica TODOS os headers (inclusive os
+ *     restritos, via declarativeNetRequest) e dispara o fetch. A resposta volta
+ *     ao painel e e exibida.
  *
- * Observacao: por seguranca, o navegador ignora alguns headers "proibidos"
- * (Host, Origin, User-Agent, Cookie, Content-Length, etc.) em um fetch comum.
- * Marcamos esses headers na UI, mas o navegador os descarta no envio.
+ * Fidelidade ao Firefox: diferente de um fetch comum (que descarta headers
+ * "proibidos" como Host, Origin, Cookie, User-Agent, etc.), aqui esses headers
+ * SAO aplicados de verdade na camada de rede pelo service worker. Marcamos esses
+ * headers na UI apenas de forma informativa.
  */
 
-// Headers que o navegador nao permite setar manualmente via fetch.
-// https://developer.mozilla.org/docs/Glossary/Forbidden_header_name
-const FORBIDDEN_HEADERS = new Set(
-  [
-    "accept-charset",
-    "accept-encoding",
-    "access-control-request-headers",
-    "access-control-request-method",
-    "connection",
-    "content-length",
-    "cookie",
-    "cookie2",
-    "date",
-    "dnt",
-    "expect",
-    "host",
-    "keep-alive",
-    "origin",
-    "referer",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "via",
-  ].map((h) => h.toLowerCase())
-);
-
-function isForbiddenHeader(name) {
-  const lower = name.trim().toLowerCase();
-  if (FORBIDDEN_HEADERS.has(lower)) return true;
-  // Prefixos proibidos.
-  return lower.startsWith("proxy-") || lower.startsWith("sec-");
-}
+// Protocolo de mensagens e lista de headers restritos vem dos modulos
+// compartilhados (carregados em panel.html antes deste arquivo).
+const { RESEND_MESSAGE_TYPE } = globalThis.ResendMessaging;
+const { isForbiddenHeader } = globalThis.ResendForbiddenHeaders;
 
 // -------------------------------------------------------------------------
 // Estado
@@ -245,10 +219,12 @@ function createHeaderRow(name = "", value = "") {
   valueInput.value = value;
 
   const markRestricted = () => {
-    row.classList.toggle("header-restricted", isForbiddenHeader(keyInput.value));
     const restricted = isForbiddenHeader(keyInput.value);
+    row.classList.toggle("header-restricted", restricted);
+    // Marcacao apenas informativa: estes headers agora SAO aplicados de verdade,
+    // via camada de rede (declarativeNetRequest) no service worker.
     keyInput.title = restricted
-      ? "Header restrito: o navegador ignora este header no reenvio."
+      ? "Header restrito: aplicado via camada de rede ao reenviar."
       : "";
   };
   keyInput.addEventListener("input", markRestricted);
@@ -302,26 +278,21 @@ async function resend() {
     return;
   }
 
-  const headers = new Headers();
-  const skipped = [];
-  for (const h of collectHeaders()) {
-    if (isForbiddenHeader(h.name)) {
-      skipped.push(h.name);
-      continue;
-    }
-    try {
-      headers.append(h.name, h.value);
-    } catch {
-      skipped.push(h.name);
-    }
-  }
-
-  const options = { method, headers, redirect: "follow" };
+  // Coleta TODOS os headers (inclusive os restritos): quem decide o roteamento
+  // (fetch direto x declarativeNetRequest) e o service worker.
+  const headers = collectHeaders();
 
   // GET/HEAD nao podem ter body.
-  if (method !== "GET" && method !== "HEAD" && el.bodyInput.value !== "") {
-    options.body = el.bodyInput.value;
-  }
+  const hasBody =
+    method !== "GET" && method !== "HEAD" && el.bodyInput.value !== "";
+
+  const payload = {
+    type: RESEND_MESSAGE_TYPE,
+    method,
+    url,
+    headers,
+    body: hasBody ? el.bodyInput.value : null,
+  };
 
   el.sendBtn.disabled = true;
   el.sendBtn.textContent = "Enviando...";
@@ -329,17 +300,24 @@ async function resend() {
   el.responseMeta.textContent = "Enviando requisicao...";
   el.responseBody.textContent = "";
 
-  const started = performance.now();
   try {
-    const res = await fetch(url, options);
-    const elapsed = Math.round(performance.now() - started);
-    const text = await res.text();
-    showResponse(res, text, elapsed, skipped);
+    // Delega o reenvio ao service worker, que aplica os headers restritos via
+    // camada de rede e dispara o fetch com credentials:"include".
+    const resp = await chrome.runtime.sendMessage(payload);
+
+    if (!resp) {
+      showResponseError(
+        "Sem resposta do service worker. Recarregue a extensao e tente novamente."
+      );
+    } else if (resp.error) {
+      showResponseError(resp.error);
+    } else {
+      showResponse(resp);
+    }
   } catch (err) {
     showResponseError(
-      "Falha ao reenviar: " +
-        (err && err.message ? err.message : String(err)) +
-        "\n\n(Pode ser bloqueio de CORS, rede ou URL invalida.)"
+      "Falha ao comunicar com o service worker: " +
+        (err && err.message ? err.message : String(err))
     );
   } finally {
     el.sendBtn.disabled = false;
@@ -347,23 +325,33 @@ async function resend() {
   }
 }
 
-function showResponse(res, text, elapsed, skipped) {
-  const ok = res.ok;
+// Recebe a resposta do service worker:
+// { status, statusText, headers:[{name,value}], bodyText, elapsedMs, error }.
+function showResponse(resp) {
+  const ok = resp.status >= 200 && resp.status < 400;
   const statusClass = ok ? "status-ok" : "status-err";
 
-  let meta =
-    `<span class="${statusClass}">${res.status} ${res.statusText}</span>` +
-    `  &middot;  ${elapsed} ms  &middot;  ${formatBytes(text.length)}`;
+  const contentType = findHeaderValue(resp.headers, "content-type");
 
-  if (skipped.length) {
-    meta +=
-      `<br/><span class="hint">Headers ignorados pelo navegador: ` +
-      skipped.map(escapeHtml).join(", ") +
-      `</span>`;
-  }
+  const meta =
+    `<span class="${statusClass}">${resp.status} ${escapeHtml(
+      resp.statusText || ""
+    )}</span>` +
+    `  &middot;  ${resp.elapsedMs} ms  &middot;  ${formatBytes(
+      resp.bodyText.length
+    )}`;
 
   el.responseMeta.innerHTML = meta;
-  el.responseBody.textContent = prettify(text, res.headers.get("content-type"));
+  el.responseBody.textContent = prettify(resp.bodyText, contentType);
+}
+
+// Busca o valor de um header (case-insensitive) na lista da resposta.
+function findHeaderValue(headers, name) {
+  const lower = name.toLowerCase();
+  const found = (headers || []).find(
+    (h) => h.name && h.name.toLowerCase() === lower
+  );
+  return found ? found.value : null;
 }
 
 function showResponseError(message) {

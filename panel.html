@@ -56,7 +56,7 @@
           <!-- Aba Headers -->
           <section class="tab-panel active" data-panel="headers">
             <div class="headers-toolbar">
-              <span class="hint">Headers restritos (Host, Origin, etc.) sao ignorados pelo navegador.</span>
+              <span class="hint">Headers restritos (Host, Origin, etc.) sao aplicados via camada de rede ao reenviar.</span>
               <button id="addHeaderBtn" class="btn btn-ghost">+ Header</button>
             </div>
             <div id="headersEditor" class="headers-editor"></div>
@@ -81,6 +81,8 @@
       </main>
     </div>
 
+    <script src="shared/messaging.js"></script>
+    <script src="shared/forbidden-headers.js"></script>
     <script src="panel.js"></script>
   </body>
 </html>
