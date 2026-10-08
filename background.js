@@ -15,9 +15,12 @@
  *  1. panel.js envia {method,url,headers,body} via chrome.runtime.sendMessage.
  *  2. Separamos headers normais (vao direto no fetch) dos restritos (vao via DNR).
  *  3. Registramos UMA regra dinamica temporaria que: aplica (set) os headers
- *     restritos e remove o header-marcador. Escopo: urlFilter da URL alvo +
- *     resourceTypes ["xmlhttprequest"], com ciclo de vida curtissimo (criada
- *     imediatamente antes do fetch, removida no finally em TODOS os caminhos).
+ *     restritos e remove o header-marcador. Escopo: regexFilter que casa
+ *     EXATAMENTE a URL alvo + resourceTypes ["xmlhttprequest"], com ciclo de
+ *     vida curtissimo (criada imediatamente antes do fetch, removida no finally
+ *     em TODOS os caminhos). O escopo e apenas por URL: enquanto a regra esta
+ *     viva, outra requisicao xmlhttprequest para a MESMA URL tambem seria
+ *     afetada, mas a janela e minima por desenho.
  *  4. Disparamos o fetch com credentials:"include" (cookies de sessao, padrao
  *     Firefox) e um header-marcador unico para associar a requisicao a regra.
  *  5. Lemos a resposta e devolvemos ao painel; a regra e sempre removida.
@@ -55,13 +58,21 @@ function makeMarkerToken() {
 }
 
 // -------------------------------------------------------------------------
-// Monta a URL alvo escapada para urlFilter da regra DNR.
+// Monta o regexFilter que casa EXATAMENTE a URL alvo da regra DNR.
 // -------------------------------------------------------------------------
-// urlFilter trata alguns caracteres como especiais; usamos ancoras simples e a
-// propria URL para casar a requisicao exata do nosso fetch.
-function buildUrlFilter(url) {
-  // "|" ancora inicio/fim da URL em declarativeNetRequest.
-  return "|" + url + "|";
+// Nao usamos urlFilter aqui: nele os caracteres "*", "^" e "|" sao tokens de
+// pattern (curinga, separador e ancora) e NAO ha como escapa-los. Uma URL com
+// esses caracteres (ou com "?", "+", "." na query) poderia nao casar e os
+// headers restritos sumiriam silenciosamente. Com regexFilter escapamos todos
+// os metacaracteres de regex e ancoramos com ^...$ para casar a URL inteira,
+// garantindo correspondencia exata e previsivel.
+function escapeRegexFilter(url) {
+  // Escapa os metacaracteres de regex aceitos pelo motor RE2 do Chromium.
+  return url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildRegexFilter(url) {
+  return "^" + escapeRegexFilter(url) + "$";
 }
 
 // -------------------------------------------------------------------------
@@ -83,6 +94,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         headers: [],
         bodyText: "",
         elapsedMs: 0,
+        restrictedHeaders: [],
         error: err && err.message ? err.message : String(err),
       })
     );
@@ -136,9 +148,11 @@ async function handleResend({ method, url, headers, body }) {
         requestHeaders: requestHeadersActions,
       },
       condition: {
-        // Casa exatamente a URL do nosso fetch; ciclo de vida curtissimo
-        // (removida no finally) reduz a janela de exposicao a outras requisicoes.
-        urlFilter: buildUrlFilter(url),
+        // Casa exatamente a URL do nosso fetch via regex ancorada; ciclo de
+        // vida curtissimo (removida no finally) reduz a janela de exposicao a
+        // outras requisicoes xmlhttprequest para a MESMA URL enquanto a regra
+        // esta viva (o escopo e so por URL, nao ha condicao por header).
+        regexFilter: buildRegexFilter(url),
         resourceTypes: ["xmlhttprequest"],
       },
     };
@@ -190,6 +204,9 @@ async function handleResend({ method, url, headers, body }) {
       headers: responseHeaders,
       bodyText,
       elapsedMs,
+      // Nomes dos headers restritos roteados via DNR, para o painel sinalizar
+      // ao usuario que foram aplicados na camada de rede.
+      restrictedHeaders: restrictedHeaders.map((h) => h.name),
       error: null,
     };
   } catch (err) {
@@ -199,6 +216,7 @@ async function handleResend({ method, url, headers, body }) {
       headers: [],
       bodyText: "",
       elapsedMs: 0,
+      restrictedHeaders: restrictedHeaders.map((h) => h.name),
       error:
         "Falha ao reenviar: " +
         (err && err.message ? err.message : String(err)) +

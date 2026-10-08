@@ -333,13 +333,26 @@ function showResponse(resp) {
 
   const contentType = findHeaderValue(resp.headers, "content-type");
 
-  const meta =
+  let meta =
     `<span class="${statusClass}">${resp.status} ${escapeHtml(
       resp.statusText || ""
     )}</span>` +
     `  &middot;  ${resp.elapsedMs} ms  &middot;  ${formatBytes(
       resp.bodyText.length
     )}`;
+
+  // Sinaliza ao usuario quais headers restritos foram aplicados via camada de
+  // rede (declarativeNetRequest). Sem esse aviso, se a aplicacao falhasse a
+  // resposta apareceria normal e a edicao teria passado despercebida.
+  const applied = Array.isArray(resp.restrictedHeaders)
+    ? resp.restrictedHeaders
+    : [];
+  if (applied.length > 0) {
+    meta +=
+      `<div class="response-note">Headers restritos aplicados via camada ` +
+      `de rede: ${escapeHtml(applied.join(", "))}. Confirme na aba Network do ` +
+      `alvo se chegaram com o valor editado.</div>`;
+  }
 
   el.responseMeta.innerHTML = meta;
   el.responseBody.textContent = prettify(resp.bodyText, contentType);

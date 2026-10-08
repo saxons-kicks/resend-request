@@ -52,17 +52,27 @@ tem **fidelidade total** ao *Edit & Resend* do Firefox:
    envia ao service worker via `chrome.runtime.sendMessage`.
 2. O service worker (`background.js`) separa os headers normais (que vão direto
    no `fetch`) dos restritos. Antes do `fetch`, registra uma **regra dinâmica
-   temporária** de `declarativeNetRequest` (`modifyHeaders`) que aplica os
-   headers restritos apenas àquela requisição (escopo por URL + um
-   header-marcador único) e dispara o `fetch` com `credentials: "include"`.
+   temporária** de `declarativeNetRequest` (`modifyHeaders`) que reescreve os
+   headers restritos. O escopo da regra é **por URL** (um `regexFilter`
+   ancorado que casa exatamente a URL alvo + `resourceTypes:
+   ["xmlhttprequest"]`); em seguida dispara o `fetch` com `credentials:
+   "include"`.
 3. A regra é **sempre removida** depois do `fetch` (inclusive em erro), evitando
-   acúmulo e efeitos colaterais em outras requisições.
-4. A resposta (status, tempo, headers e corpo) volta ao painel e é exibida.
+   acúmulo de regras.
+4. A resposta (status, tempo, headers e corpo) volta ao painel e é exibida. O
+   painel ainda lista quais headers restritos foram roteados pela regra, para
+   você conferir na aba Network do alvo que chegaram com o valor editado.
 
 ## Limitações conhecidas
 
 - O reenvio continua sujeito às regras de **CORS** da origem alvo quando ela
   rejeita requisições de outras origens no nível do servidor.
+- **Escopo da regra de headers restritos é só por URL.** A regra
+  `declarativeNetRequest` casa a URL alvo exata, não a requisição específica.
+  Enquanto ela está viva — uma janela curtíssima, entre o registro e a remoção
+  no `finally` — qualquer outra requisição `xmlhttprequest` para a **mesma URL**
+  também teria seus headers restritos reescritos. Na prática o risco é baixo por
+  causa da janela mínima, mas o isolamento não é por requisição individual.
 - A edição é feita por requisição; não há reexecução em lote.
 
 ## Estrutura

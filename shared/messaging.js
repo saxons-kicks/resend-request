@@ -28,6 +28,11 @@
  *     headers: [{ name: string, value: string }],  // headers da resposta
  *     bodyText: string,                   // corpo da resposta como texto
  *     elapsedMs: number,                  // tempo medido no worker
+ *     restrictedHeaders: [string],        // nomes dos headers restritos que o
+ *                                         //   worker roteou via DNR nesta req.
+ *                                         //   (para o painel sinalizar ao
+ *                                         //   usuario que foram aplicados na
+ *                                         //   camada de rede)
  *     error: string|null                  // mensagem de erro, se houver
  *   }
  */
